@@ -39,6 +39,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Path to YAML configuration file",
     )
     parser.add_argument(
+        "--tracker-config",
+        default=None,
+        help="Optional tracker YAML path. Overrides tracking.tracker_config in the main config.",
+    )
+    parser.add_argument(
         "--save-video",
         action="store_true",
         help="Save annotated video to outputs directory",
@@ -375,7 +380,7 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     config = copy.deepcopy(base_config)
     model_cfg = config.get("model", {})
     tracking_cfg = dict(config.get("tracking", {}) or {})
-    tracker_cfg_rel = tracking_cfg.get("tracker_config", str(DEFAULT_TRACKER_CFG_REL))
+    tracker_cfg_rel = args.tracker_config or tracking_cfg.get("tracker_config", str(DEFAULT_TRACKER_CFG_REL))
     tracker_cfg = resolve_path(PROJECT_ROOT, tracker_cfg_rel)
     lpr_cfg = dict(config.get("license_plate_recognition") or {})
     lpr_enabled = bool(lpr_cfg.get("enable")) or args.lpr
