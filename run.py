@@ -75,7 +75,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
-def prepare_tracker(config: Dict[str, object], tracker_cfg_path: Path) -> DetectorTracker:
+def prepare_tracker(config: Dict[str, object], tracker_cfg_path: Path, frame_rate: int) -> DetectorTracker:
     model_cfg = config.get("model", {})
     tracking_cfg = config.get("tracking", {})
     return DetectorTracker(
@@ -86,6 +86,8 @@ def prepare_tracker(config: Dict[str, object], tracker_cfg_path: Path) -> Detect
         conf=float(tracking_cfg.get("conf", 0.25)),
         iou=float(tracking_cfg.get("iou", 0.45)),
         max_det=int(tracking_cfg.get("max_det", 1000)),
+        tracking_options=tracking_cfg,
+        frame_rate=frame_rate,
     )
 
 
@@ -447,9 +449,9 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     clip_post_seconds = _get_float_config(outputs_cfg.get("clip_post_seconds"), 1.0)
     clip_subdir = str(outputs_cfg.get("clip_dir") or "clips")
 
-    tracker = prepare_tracker(config, tracker_cfg)
-    video_writer = None
     fps = metadata.fps or 25.0
+    tracker = prepare_tracker(config, tracker_cfg, int(round(fps)))
+    video_writer = None
     video_output_path = output_dir / f"{source_path.stem}.mp4"
     csv_output_path = output_dir / f"{source_path.stem}.csv"
     debug_rows: List[Dict[str, object]] = []
