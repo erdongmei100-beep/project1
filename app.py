@@ -23,7 +23,7 @@ COLS = {
     "plate_text": "plate_text",
     "plate_score": "plate_score",
     "lpr_status": "lpr_status",
-    "bbox": "plate_bbox"             # 读取坐标用于动态裁切
+    "bbox": "best_bbox"             
 }
 
 # ================= 样式注入 (CSS) =================
@@ -67,8 +67,13 @@ def inject_custom_css():
         .read-only-text {
             color: #6c757d;
             font-size: 14px;
-            margin-top: 5px;
+            margin-top: 8px;
+            margin-bottom: 8px;
             font-family: monospace;
+            background-color: #f8f9fa;
+            padding: 5px;
+            border-radius: 4px;
+            border: 1px solid #e9ecef;
         }
         </style>
     """, unsafe_allow_html=True)
@@ -98,11 +103,15 @@ def initialize_dataframe(csv_path: Path) -> pd.DataFrame:
     if COLS["plate_score"] in df.columns:
         df[COLS["plate_score"]] = pd.to_numeric(df[COLS["plate_score"]], errors='coerce')
 
-    # 初始化辅助列
+    # 【核心修复】初始化辅助列，并强制处理布尔值
+    # 防止 CSV 里存的是 "True" 字符串导致 sum() 失败
     if "reviewed" not in df.columns:
         df["reviewed"] = False
     else:
-        df["reviewed"] = df["reviewed"].astype(bool).fillna(False)
+        # 强制将字符串 'True'/'False' 转换为布尔值 True/False
+        # map 能够处理字符串和布尔值的混合情况
+        bool_map = {'True': True, 'False': False, 'true': True, 'false': False, True: True, False: False}
+        df["reviewed"] = df["reviewed"].map(bool_map).fillna(False)
 
     if "manual_plate" not in df.columns:
         df["manual_plate"] = df.get(COLS["plate_text"], "").fillna("")
@@ -110,7 +119,7 @@ def initialize_dataframe(csv_path: Path) -> pd.DataFrame:
     if "is_excluded" not in df.columns:
         df["is_excluded"] = False
     else:
-        df["is_excluded"] = df["is_excluded"].astype(bool).fillna(False)
+        df["is_excluded"] = df["is_excluded"].map(bool_map).fillna(False) if "is_excluded" in df.columns else False
 
     return df
 
@@ -172,21 +181,18 @@ def main():
     task_data = get_task_data(selected_task, csv_path)
     df = task_data["df"]
     
-    # --- 顶部统计 (恢复 AI识别置信度) ---
-    col_stat1, col_stat2, col_stat3 = st.columns(3)
+    # --- 顶部统计 (已移除 AI识别置信度) ---
+    # 改为两列布局
+    col_stat1, col_stat2 = st.columns(2)
     idx = task_data["index"]
     
-    reviewed_count = df["reviewed"].sum()
+    # 【核心修复】更安全的计数方式，过滤出值为True的行数
+    reviewed_count = df[df["reviewed"] == True].shape[0]
     total = len(df)
     
-    # 计算平均置信度
-    avg_conf = 0.00
-    if COLS["plate_score"] in df.columns and not df[COLS["plate_score"]].empty:
-        avg_conf = df[COLS["plate_score"]].mean()
-
     col_stat1.metric("总事件", total)
-    col_stat2.metric("AI识别置信度", f"{avg_conf:.2f}") # 恢复此项
-    col_stat3.metric("复核进度", f"{reviewed_count}/{total}")
+    # col_stat2.metric("AI识别置信度", ...) # 已删除
+    col_stat2.metric("复核详细资料", f"{reviewed_count}/{total}")
     
     c_prev, c_curr, c_next = st.columns([1, 2, 1])
     with c_prev:
@@ -219,6 +225,7 @@ def main():
         # --- 动态车牌显示 ---
         crop_img = load_image_robust(row.get(COLS["plate_crop"]))
         
+        # 兼容逻辑：如果没有文件，但有大图和坐标，尝试手动切
         if crop_img is None and full_img is not None and pd.notna(row.get(COLS["bbox"])):
             crop_img = crop_plate_dynamic(full_img, row[COLS["bbox"]])
 
@@ -239,7 +246,7 @@ def main():
         else:
             st.markdown(f'<span class="status-badge-fail">⚠️ {lpr_val}</span>', unsafe_allow_html=True)
             
-        # [修改点]：新增不可编辑的灰色字
+        # 不可编辑的灰色字
         st.markdown(f'<div class="read-only-text">识别结果：{ai_plate_text}</div>', unsafe_allow_html=True)
         
         st.divider()
@@ -265,20 +272,32 @@ def main():
         
         with b_col1:
             if st.button("✅ 保存并通过", type="primary", use_container_width=True):
+                # 更新内存中的 DataFrame
                 df.at[task_data["index"], "manual_plate"] = new_plate
                 df.at[task_data["index"], "reviewed"] = True
                 df.at[task_data["index"], "is_excluded"] = False
+                
+                # 写入 CSV
                 df.to_csv(task_data["csv_path"], index=False)
+                
+                # 确保 Session State 同步更新
                 task_data["df"] = df
+                
                 st.toast("✅ 已保存为【已复核】")
                 st.rerun()
 
         with b_col2:
             if st.button("🚫 排除此记录", use_container_width=True):
+                # 更新内存中的 DataFrame
                 df.at[task_data["index"], "is_excluded"] = True
                 df.at[task_data["index"], "reviewed"] = True
+                
+                # 写入 CSV
                 df.to_csv(task_data["csv_path"], index=False)
+                
+                # 确保 Session State 同步更新
                 task_data["df"] = df
+                
                 st.toast("🚫 已标记为【排除】")
                 st.rerun()
 

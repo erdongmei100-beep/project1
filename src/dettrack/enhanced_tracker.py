@@ -275,7 +275,14 @@ class EnhancedBYTETracker(BYTETracker):
             feature = None
             if img is not None and xyxy_boxes is not None:
                 feature = _to_feature_vector(img, xyxy_boxes[idx])
-            tracks.append(MotionAwareSTrack(xywh.tolist(), float(score), cls, feature=feature))
+            tracks.append(
+                MotionAwareSTrack(
+                    np.asarray(xywh, dtype=np.float32),
+                    float(score),
+                    cls,
+                    feature=feature,
+                )
+            )
         return tracks
 
     def multi_predict(self, tracks: list[MotionAwareSTrack]):
