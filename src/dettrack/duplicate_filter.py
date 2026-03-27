@@ -83,6 +83,71 @@ def _box_width(box: np.ndarray) -> float:
     return max(float(box[2] - box[0]), 1e-6)
 
 
+def find_merged_box_indices(
+    detections,
+    *,
+    same_class_only: bool = True,
+) -> np.ndarray:
+    """Find oversized boxes that likely merge two adjacent vehicles into one detection."""
+
+    data = _ensure_detection_array(detections)
+    if len(data) <= 2:
+        return np.empty((0,), dtype=int)
+
+    merged: set[int] = set()
+    for large_idx, large in enumerate(data):
+        large_box = large[:4]
+        large_area = _box_area(large_box)
+        large_width = _box_width(large_box)
+        large_height = _box_height(large_box)
+        if large_area <= 1.0:
+            continue
+
+        child_centers_x: list[float] = []
+        child_bottoms: list[float] = []
+        child_widths: list[float] = []
+        child_areas: list[float] = []
+
+        for small_idx, small in enumerate(data):
+            if small_idx == large_idx:
+                continue
+            if same_class_only and int(large[-1]) != int(small[-1]):
+                continue
+
+            small_box = small[:4]
+            small_area = _box_area(small_box)
+            if small_area <= 1.0 or small_area >= large_area * 0.92:
+                continue
+
+            overlap_ratio = _intersection_area(large_box, small_box) / small_area
+            if overlap_ratio < 0.60:
+                continue
+
+            child_cx, child_bottom = _bottom_center(small_box)
+            child_centers_x.append(child_cx)
+            child_bottoms.append(child_bottom)
+            child_widths.append(_box_width(small_box))
+            child_areas.append(small_area)
+
+        if len(child_centers_x) < 2:
+            continue
+
+        horizontal_separation_ratio = (max(child_centers_x) - min(child_centers_x)) / max(large_width, 1e-6)
+        bottom_alignment_ratio = (max(child_bottoms) - min(child_bottoms)) / max(large_height, 1e-6)
+        width_expansion_ratio = large_width / max(max(child_widths), 1e-6)
+        child_area_ratio = sum(child_areas) / max(large_area, 1e-6)
+
+        if (
+            horizontal_separation_ratio >= 0.30
+            and bottom_alignment_ratio <= 0.18
+            and width_expansion_ratio >= 1.35
+            and child_area_ratio >= 0.40
+        ):
+            merged.add(large_idx)
+
+    return np.asarray(sorted(merged), dtype=int)
+
+
 def _evaluate_pair(
     large_box: np.ndarray,
     small_box: np.ndarray,
@@ -180,10 +245,11 @@ def filter_duplicate_box_indices(
 
     score_column = -2 if data.shape[1] >= 6 else 4
     order = np.argsort(-data[:, score_column])
+    merged_candidates = set(find_merged_box_indices(data, same_class_only=same_class_only).tolist())
     suppressed: set[int] = set()
 
     for left_pos, large_idx in enumerate(order):
-        if large_idx in suppressed:
+        if large_idx in suppressed or large_idx in merged_candidates:
             continue
 
         large = data[large_idx]
@@ -213,6 +279,8 @@ def filter_duplicate_box_indices(
             )
             if not decision.keep_small_box:
                 suppressed.add(int(small_idx))
+
+    suppressed.update(merged_candidates)
 
     keep = [idx for idx in range(len(data)) if idx not in suppressed]
     return np.asarray(keep, dtype=int)

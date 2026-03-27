@@ -56,6 +56,7 @@ class ROIManager:
         self._scaled_polygon: Optional[List[Point]] = None
         self._current_polygon: List[Point] = []
         self._dynamic_polygon: List[Point] = []
+        self._last_valid_polygon: List[Point] = []
         self._last_valid_centroid: Optional[Tuple[float, float]] = None
         self._last_status: Optional[ROIStatus] = None
 
@@ -148,6 +149,8 @@ class ROIManager:
     ) -> ROIStatus:
         width, height = frame_size
         polygon: List[Point] = []
+        raw_reason = ""
+        raw_valid = False
 
         if mask is not None:
             if mask.shape[:2] != (height, width):
@@ -159,36 +162,56 @@ class ROIManager:
         if polygon:
             centroid = self._centroid(polygon)
             if centroid is None:
-                self.is_active = False
-                self._dynamic_polygon = []
-                reason = "invalid_centroid"
-                valid = False
+                raw_reason = "invalid_centroid"
+                raw_valid = False
             else:
                 cx, _ = centroid
                 if cx < width * self.min_centroid_x_ratio:
-                    self.is_active = False
-                    self._dynamic_polygon = []
-                    reason = "centroid_left_side"
-                    valid = False
+                    raw_reason = "centroid_left_side"
+                    raw_valid = False
                 else:
                     polygon_area = float(cv2.contourArea(np.array(polygon, dtype=np.float32)))
                     if polygon_area < width * height * self.min_area_ratio:
-                        self.is_active = False
-                        self._dynamic_polygon = []
-                        reason = "area_too_small"
-                        valid = False
+                        raw_reason = "area_too_small"
+                        raw_valid = False
                     else:
-                        self.is_active = True
-                        self._dynamic_polygon = polygon
-                        reason = "filters_passed"
-                        valid = True
+                        raw_reason = "filters_passed"
+                        raw_valid = True
+                        self._last_valid_centroid = centroid
         else:
-            self.is_active = False
-            self._dynamic_polygon = []
-            reason = "no_mask_from_yolo"
-            valid = False
+            raw_reason = "no_mask_from_yolo"
+            raw_valid = False
 
         self._current_polygon = polygon
+
+        if raw_valid:
+            self.good_streak += 1
+            self.bad_streak = 0
+            self.is_active = True
+            self._dynamic_polygon = list(polygon)
+            self._last_valid_polygon = list(polygon)
+            reason = raw_reason
+            valid = True
+        else:
+            self.good_streak = 0
+            self.bad_streak += 1
+            hold_last_valid = (
+                bool(self._last_valid_polygon)
+                and self.bad_streak <= self.bad_streak_tolerance
+            )
+            if hold_last_valid:
+                # 车道分割在路侧视角下容易被大车遮挡几帧；短时失败时继续沿用上一帧
+                # 的有效 ROI，可避免事件被硬切成多段。
+                self.is_active = True
+                self._dynamic_polygon = list(self._last_valid_polygon)
+                reason = f"holding_last_valid:{raw_reason}"
+                valid = True
+            else:
+                self.is_active = False
+                self._dynamic_polygon = []
+                reason = raw_reason
+                valid = False
+
         status_polygon = self._dynamic_polygon if self.is_active else []
         status = ROIStatus(polygon=status_polygon, valid=valid, reason=reason)
         self._last_status = status

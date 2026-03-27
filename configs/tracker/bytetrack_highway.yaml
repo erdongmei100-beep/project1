@@ -1,45 +1,39 @@
 # Highway-side oblique camera tuning for the enhanced ByteTrack wrapper.
-# 设计目标：
-# 1. 尽量降低急变道和短时遮挡后的 ID 重置。
-# 2. 压制低质量新框直接起新 ID，减少“同车多 ID”。
-# 3. 给横向突发机动更大的门控范围，但保持纵向门控相对保守，避免串车。
 
 tracker_type: bytetrack
 
-# 第一阶段只接受相对可靠的检测，避免杂散框污染主关联。
 track_high_thresh: 0.35
-
-# 第二阶段允许更低分的框参与“找回旧轨迹”，对轻遮挡更友好。
 track_low_thresh: 0.08
-
-# 起新轨迹比找回旧轨迹更严格，减少重复分配新 ID。
 new_track_thresh: 0.42
-
-# 高速路场景中车辆短时遮挡和车道切入常见，适当延长 lost 生命周期。
 track_buffer: 80
-
-# 主关联阈值。当前代价矩阵不再是纯 IoU，因此比原版略收紧。
 match_thresh: 0.72
 fuse_score: true
 
-# ===== EnhancedBYTETracker 自定义参数 =====
-# 主关联阶段：降低纯 IoU 的统治力，提高运动模型权重。
+# Primary association.
 primary_iou_weight: 0.30
 primary_motion_weight: 0.52
 primary_appearance_weight: 0.18
 
-# 兜底重关联阶段：允许更宽的横向搜索，但仍保留一定外观约束。
+# Fallback association.
 fallback_match_thresh: 0.67
 fallback_appearance_weight: 0.22
-
-# 马氏距离门控。高速急变道时需要比通用场景更宽松。
 mahalanobis_gate: 14.0
-
-# 第一阶段中心门控：横向放宽，纵向保持中等。
 center_gate_x: 1.60
 center_gate_y: 0.65
-
-# 兜底阶段中心门控：横向再放宽一档，用于急切入后的找回。
 fallback_center_gate_x: 3.10
 fallback_center_gate_y: 1.00
 
+# Lost-track handover.
+handover_match_thresh: 0.82
+handover_max_frames: 18
+handover_center_gate_x: 3.60
+handover_center_gate_y: 1.90
+handover_appearance_weight: 0.14
+handover_motion_weight: 0.86
+
+# Prevent stale lost IDs from stealing detections already owned by a stable live track.
+stable_track_min_hits: 4
+revive_conflict_iou: 0.45
+revive_conflict_center_x: 0.55
+revive_conflict_center_y: 0.35
+revive_conflict_size_log: 0.55

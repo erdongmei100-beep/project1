@@ -32,6 +32,12 @@ def make_args():
         fallback_center_gate_x=2.40,
         fallback_center_gate_y=0.90,
         fallback_appearance_weight=0.25,
+        handover_match_thresh=0.78,
+        handover_max_frames=12,
+        handover_center_gate_x=2.80,
+        handover_center_gate_y=1.60,
+        handover_appearance_weight=0.18,
+        handover_motion_weight=0.82,
     )
 
 
@@ -48,7 +54,7 @@ class EnhancedTrackerTests(unittest.TestCase):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         first_det = make_boxes([[100, 100, 160, 160, 0.95, 0]])
         empty_det = make_boxes(np.empty((0, 6), dtype=np.float32))
-        reappear_det = make_boxes([[190, 100, 250, 160, 0.93, 0]])
+        reappear_det = make_boxes([[200, 100, 260, 160, 0.93, 0]])
 
         baseline_first = baseline.update(first_det, frame)
         enhanced_first = enhanced.update(first_det, frame)
@@ -57,10 +63,20 @@ class EnhancedTrackerTests(unittest.TestCase):
         baseline_last = baseline.update(reappear_det, frame)
         enhanced_last = enhanced.update(reappear_det, frame)
 
-        self.assertEqual(int(baseline_first[0][4]), 1)
-        self.assertEqual(int(enhanced_first[0][4]), 1)
-        self.assertEqual(int(baseline_last[0][4]), 2)
-        self.assertEqual(int(enhanced_last[0][4]), 1)
+        enhanced_first_id = int(enhanced_first[0][4])
+        enhanced_last_id = int(enhanced_last[0][4])
+        self.assertTrue(len(baseline_last) == 0 or int(baseline_last[0][4]) != int(baseline_first[0][4]))
+        self.assertGreater(len(enhanced_last), 0)
+        self.assertEqual(enhanced_last_id, enhanced_first_id)
+
+    def test_block_lost_revival_on_detection_reserved_by_active_track(self):
+        tracker = EnhancedBYTETracker(args=make_args(), frame_rate=30)
+        active_track = tracker.init_track(make_boxes([[200, 100, 260, 170, 0.95, 0]]))[0]
+        active_track.tracklet_len = 6
+        detection = tracker.init_track(make_boxes([[202, 102, 258, 168, 0.92, 0]]))[0]
+
+        self.assertTrue(tracker._detection_conflicts_with_active_track(detection, [active_track]))
+        self.assertEqual(tracker._reactivation_candidate_indices([active_track], [detection]), [])
 
 
 if __name__ == "__main__":

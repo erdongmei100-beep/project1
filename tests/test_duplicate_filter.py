@@ -37,6 +37,20 @@ class DuplicateFilterTests(unittest.TestCase):
         self.assertEqual(keep.tolist(), [0, 1])
 
 
+    def test_remove_merged_large_box_covering_two_adjacent_cars(self):
+        detections = np.array(
+            [
+                [100, 120, 420, 310, 0.95, 0],
+                [110, 150, 220, 300, 0.90, 0],
+                [260, 145, 380, 305, 0.88, 0],
+            ],
+            dtype=np.float32,
+        )
+
+        keep = filter_duplicate_box_indices(detections)
+        self.assertEqual(keep.tolist(), [1, 2])
+
+
 if __name__ == "__main__":
     unittest.main()
 

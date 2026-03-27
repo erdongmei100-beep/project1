@@ -66,6 +66,45 @@ def _appearance_distance(track_feature: np.ndarray | None, det_feature: np.ndarr
     return float(np.clip((1.0 - cosine) * 0.5, 0.0, 1.0))
 
 
+def _xyah_to_xywh(xyah: np.ndarray) -> np.ndarray:
+    """把 ByteTrack 使用的 xyah 状态转回更直观的 xywh。"""
+
+    width = float(xyah[2]) * float(xyah[3])
+    return np.asarray([float(xyah[0]), float(xyah[1]), width, float(xyah[3])], dtype=np.float32)
+
+
+def _xywh_to_xyxy(xywh: np.ndarray) -> np.ndarray:
+    half_w = float(xywh[2]) * 0.5
+    half_h = float(xywh[3]) * 0.5
+    return np.asarray(
+        [
+            float(xywh[0]) - half_w,
+            float(xywh[1]) - half_h,
+            float(xywh[0]) + half_w,
+            float(xywh[1]) + half_h,
+        ],
+        dtype=np.float32,
+    )
+
+
+def _bbox_iou_xywh(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    a = _xywh_to_xyxy(box_a)
+    b = _xywh_to_xyxy(box_b)
+    x1 = max(float(a[0]), float(b[0]))
+    y1 = max(float(a[1]), float(b[1]))
+    x2 = min(float(a[2]), float(b[2]))
+    y2 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
+    area_b = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    denom = area_a + area_b - inter
+    if denom <= 1e-6:
+        return 0.0
+    return inter / denom
+
+
 class AdaptiveKalmanFilterXYAH(KalmanFilterXYAH):
     """对 x/vx 方向引入更强的可调过程噪声。
 
@@ -137,6 +176,7 @@ class MotionAwareSTrack(STrack):
         self.latest_feature: np.ndarray | None = None
         self.last_residual_xy = np.zeros((2,), dtype=np.float32)
         self.last_observation_xyah = self.tlwh_to_xyah(self._tlwh)
+        self.last_observation_frame = 0
         self.lateral_motion_score = 0.0
         self._feature_momentum = 0.85
         self.update_feature(feature)
@@ -210,6 +250,7 @@ class MotionAwareSTrack(STrack):
     def activate(self, kalman_filter: AdaptiveKalmanFilterXYAH, frame_id: int):
         super().activate(kalman_filter, frame_id)
         self.last_observation_xyah = self.convert_coords(self._tlwh)
+        self.last_observation_frame = frame_id
         self.last_residual_xy = np.zeros((2,), dtype=np.float32)
         self.lateral_motion_score = 0.0
 
@@ -234,6 +275,7 @@ class MotionAwareSTrack(STrack):
         self.angle = new_track.angle
         self.idx = new_track.idx
         self.last_observation_xyah = measurement
+        self.last_observation_frame = frame_id
         self.update_feature(new_track.smooth_feature)
 
     def re_activate(self, new_track: MotionAwareSTrack, frame_id: int, new_id: bool = False):
@@ -258,6 +300,17 @@ class EnhancedBYTETracker(BYTETracker):
         self.fallback_center_gate_x = float(_get_cfg(args, "fallback_center_gate_x", 2.40))
         self.fallback_center_gate_y = float(_get_cfg(args, "fallback_center_gate_y", 0.90))
         self.fallback_appearance_weight = float(_get_cfg(args, "fallback_appearance_weight", 0.25))
+        self.handover_match_thresh = float(_get_cfg(args, "handover_match_thresh", 0.78))
+        self.handover_max_frames = int(_get_cfg(args, "handover_max_frames", 12))
+        self.handover_center_gate_x = float(_get_cfg(args, "handover_center_gate_x", 2.80))
+        self.handover_center_gate_y = float(_get_cfg(args, "handover_center_gate_y", 1.60))
+        self.handover_appearance_weight = float(_get_cfg(args, "handover_appearance_weight", 0.18))
+        self.handover_motion_weight = float(_get_cfg(args, "handover_motion_weight", 0.82))
+        self.stable_track_min_hits = int(_get_cfg(args, "stable_track_min_hits", 4))
+        self.revive_conflict_iou = float(_get_cfg(args, "revive_conflict_iou", 0.45))
+        self.revive_conflict_center_x = float(_get_cfg(args, "revive_conflict_center_x", 0.55))
+        self.revive_conflict_center_y = float(_get_cfg(args, "revive_conflict_center_y", 0.35))
+        self.revive_conflict_size_log = float(_get_cfg(args, "revive_conflict_size_log", 0.55))
 
     def get_kalmanfilter(self) -> AdaptiveKalmanFilterXYAH:
         return AdaptiveKalmanFilterXYAH()
@@ -409,6 +462,121 @@ class EnhancedBYTETracker(BYTETracker):
                 )
         return cost_matrix
 
+    def _handover_distance(
+        self,
+        tracks: list[MotionAwareSTrack],
+        detections: list[MotionAwareSTrack],
+    ) -> np.ndarray:
+        """为“旧轨迹接管新检测”构建代价矩阵。
+
+        这里不再完全信任 KF 预测，而是更多参考轨迹最后一次被确认时的观测框。
+        原因是：你当前视频里的主问题不是持续大机动，而是“短时断追后重新出现”，
+        这时最后一次真实观测往往比若干帧后的 KF 预测更稳定。
+        """
+
+        if len(tracks) == 0 or len(detections) == 0:
+            return np.zeros((len(tracks), len(detections)), dtype=np.float32)
+
+        cost_matrix = np.full((len(tracks), len(detections)), 1e5, dtype=np.float32)
+        appearance_cost = self._appearance_distance_matrix(tracks, detections)
+
+        for row, track in enumerate(tracks):
+            gap = max(1, int(self.frame_id - max(track.end_frame, track.last_observation_frame)))
+            if gap > self.handover_max_frames:
+                continue
+
+            ref_xywh = _xyah_to_xywh(track.last_observation_xyah)
+            if track.mean is not None:
+                predicted_xywh = track.xywh
+                # 使用“最后一次真实观测”和“当前预测”做加权，兼顾稳定性与运动趋势。
+                ref_xywh = 0.7 * ref_xywh + 0.3 * predicted_xywh
+
+            width = max(float(ref_xywh[2]), 1.0)
+            height = max(float(ref_xywh[3]), 1.0)
+            risk = track.motion_risk()
+            x_gate = width * min(self.handover_center_gate_x + 0.30 * gap + 0.45 * risk, 6.5)
+            y_gate = height * min(self.handover_center_gate_y + 0.18 * gap, 4.5)
+
+            for col, det in enumerate(detections):
+                det_xywh = det.xywh
+                dx = abs(float(det_xywh[0]) - float(ref_xywh[0]))
+                dy = abs(float(det_xywh[1]) - float(ref_xywh[1]))
+                if dx > x_gate or dy > y_gate:
+                    continue
+
+                center_cost = 0.5 * (dx / max(x_gate, 1.0) + dy / max(y_gate, 1.0))
+                size_cost = min(
+                    1.2,
+                    abs(np.log(max(float(det_xywh[2]), 1.0) / width))
+                    + abs(np.log(max(float(det_xywh[3]), 1.0) / height)),
+                )
+                gap_cost = min(1.0, (gap - 1) / max(self.handover_max_frames - 1, 1))
+                motion_cost = 0.60 * center_cost + 0.25 * size_cost + 0.15 * gap_cost
+                cost_matrix[row, col] = (
+                    self.handover_motion_weight * motion_cost
+                    + self.handover_appearance_weight * appearance_cost[row, col]
+                )
+        return cost_matrix
+
+    def _recover_lost_tracks(
+        self,
+        candidate_tracks: list[MotionAwareSTrack],
+        candidate_detections: list[MotionAwareSTrack],
+    ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+        """在新轨迹激活前，用最近 lost 的旧轨迹再做一次接管尝试。"""
+
+        handover_pool = [
+            track
+            for track in candidate_tracks
+            if track.state == TrackState.Lost and (self.frame_id - track.end_frame) <= self.handover_max_frames
+        ]
+        if not handover_pool or not candidate_detections:
+            return [], list(range(len(candidate_tracks))), list(range(len(candidate_detections)))
+
+        dists = self._handover_distance(handover_pool, candidate_detections)
+        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.handover_match_thresh)
+        return matches, u_track, u_detection
+
+    def _detection_conflicts_with_active_track(
+        self,
+        detection: MotionAwareSTrack,
+        active_tracks: list[MotionAwareSTrack],
+    ) -> bool:
+        det_xywh = detection.xywh
+        for track in active_tracks:
+            if track.tracklet_len < self.stable_track_min_hits:
+                continue
+
+            track_xywh = track.xywh
+            if _bbox_iou_xywh(track_xywh, det_xywh) >= self.revive_conflict_iou:
+                return True
+
+            width = max(float(track_xywh[2]), 1.0)
+            height = max(float(track_xywh[3]), 1.0)
+            dx = abs(float(det_xywh[0]) - float(track_xywh[0])) / width
+            dy = abs(float(det_xywh[1]) - float(track_xywh[1])) / height
+            size_gap = abs(np.log(max(float(det_xywh[2]), 1.0) / width)) + abs(
+                np.log(max(float(det_xywh[3]), 1.0) / height)
+            )
+            if (
+                dx <= self.revive_conflict_center_x
+                and dy <= self.revive_conflict_center_y
+                and size_gap <= self.revive_conflict_size_log
+            ):
+                return True
+        return False
+
+    def _reactivation_candidate_indices(
+        self,
+        active_tracks: list[MotionAwareSTrack],
+        detections: list[MotionAwareSTrack],
+    ) -> list[int]:
+        return [
+            idx
+            for idx, detection in enumerate(detections)
+            if not self._detection_conflicts_with_active_track(detection, active_tracks)
+        ]
+
     def update(self, results, img: np.ndarray | None = None, feats: np.ndarray | None = None) -> np.ndarray:
         """重写 update，插入一次基于运动/外观的兜底匹配。"""
 
@@ -436,24 +604,19 @@ class EnhancedBYTETracker(BYTETracker):
             else:
                 tracked_stracks.append(track)
 
-        strack_pool = self.joint_stracks(tracked_stracks, self.lost_stracks)
-        self.multi_predict(strack_pool)
+        self.multi_predict(tracked_stracks)
 
-        dists = self.get_dists(strack_pool, detections)
+        dists = self.get_dists(tracked_stracks, detections)
         matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.args.match_thresh)
 
         for itracked, idet in matches:
-            track = strack_pool[itracked]
+            track = tracked_stracks[itracked]
             det = detections[idet]
-            if track.state == TrackState.Tracked:
-                track.update(det, self.frame_id)
-                activated_stracks.append(track)
-            else:
-                track.re_activate(det, self.frame_id, new_id=False)
-                refind_stracks.append(track)
+            track.update(det, self.frame_id)
+            activated_stracks.append(track)
 
         # 兜底重关联：当 IoU 因突发横向机动而失效时，再给未匹配轨迹一次机会。
-        fallback_tracks = [strack_pool[i] for i in u_track]
+        fallback_tracks = [tracked_stracks[i] for i in u_track]
         fallback_detections = [detections[i] for i in u_detection]
         fallback_dists = self._fallback_distance(fallback_tracks, fallback_detections)
         fb_matches, fb_u_track, fb_u_detection = matching.linear_assignment(
@@ -463,18 +626,14 @@ class EnhancedBYTETracker(BYTETracker):
         for itracked, idet in fb_matches:
             track = fallback_tracks[itracked]
             det = fallback_detections[idet]
-            if track.state == TrackState.Tracked:
-                track.update(det, self.frame_id)
-                activated_stracks.append(track)
-            else:
-                track.re_activate(det, self.frame_id, new_id=False)
-                refind_stracks.append(track)
+            track.update(det, self.frame_id)
+            activated_stracks.append(track)
 
         u_track = [u_track[idx] for idx in fb_u_track]
         u_detection = [u_detection[idx] for idx in fb_u_detection]
 
         detections_second = self.init_track(results_second, img)
-        r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
+        r_tracked_stracks = [tracked_stracks[i] for i in u_track]
         dists_second = 0.70 * matching.iou_distance(r_tracked_stracks, detections_second) + 0.30 * self._motion_distance(
             r_tracked_stracks,
             detections_second,
@@ -483,12 +642,8 @@ class EnhancedBYTETracker(BYTETracker):
         for itracked, idet in matches:
             track = r_tracked_stracks[itracked]
             det = detections_second[idet]
-            if track.state == TrackState.Tracked:
-                track.update(det, self.frame_id)
-                activated_stracks.append(track)
-            else:
-                track.re_activate(det, self.frame_id, new_id=False)
-                refind_stracks.append(track)
+            track.update(det, self.frame_id)
+            activated_stracks.append(track)
 
         for it in u_track:
             track = r_tracked_stracks[it]
@@ -506,6 +661,30 @@ class EnhancedBYTETracker(BYTETracker):
             track = unconfirmed[it]
             track.mark_removed()
             removed_stracks.append(track)
+
+        activation_detections = [detections[i] for i in u_detection]
+        active_reservations = self.joint_stracks(activated_stracks, refind_stracks)
+        reactivation_candidate_indices = self._reactivation_candidate_indices(
+            active_reservations,
+            activation_detections,
+        )
+        handover_tracks = [
+            track
+            for track in self.lost_stracks
+            if track.state == TrackState.Lost and (self.frame_id - track.end_frame) <= self.handover_max_frames
+        ]
+        handover_detections = [activation_detections[i] for i in reactivation_candidate_indices]
+        handover_matches, handover_u_track, handover_u_detection = self._recover_lost_tracks(
+            handover_tracks,
+            handover_detections,
+        )
+        for itracked, idet in handover_matches:
+            track = handover_tracks[itracked]
+            det = handover_detections[idet]
+            track.re_activate(det, self.frame_id, new_id=False)
+            refind_stracks.append(track)
+
+        u_detection = [u_detection[reactivation_candidate_indices[i]] for i in handover_u_detection]
 
         for inew in u_detection:
             track = detections[inew]

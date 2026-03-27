@@ -38,9 +38,35 @@ class ROIManagerTests(unittest.TestCase):
         mask[120:180, 120:180] = True
         status = manager.update_from_segmentation(mask, (200, 200))
         self.assertTrue(status.valid)
-        self.assertEqual(status.reason, "")
+        self.assertEqual(status.reason, "filters_passed")
         centroid_point = (150.0, 150.0)
         self.assertTrue(manager.point_in_roi(centroid_point))
+
+    def test_hold_last_valid_roi_on_short_mask_dropout(self):
+        manager = ROIManager(bad_streak_tolerance=2)
+        mask = np.zeros((200, 200), dtype=bool)
+        mask[120:180, 120:180] = True
+
+        first = manager.update_from_segmentation(mask, (200, 200))
+        second = manager.update_from_segmentation(None, (200, 200))
+
+        self.assertTrue(first.valid)
+        self.assertTrue(second.valid)
+        self.assertEqual(second.reason, "holding_last_valid:no_mask_from_yolo")
+        self.assertTrue(manager.point_in_roi((150.0, 150.0)))
+
+    def test_roi_invalid_after_dropout_tolerance_expires(self):
+        manager = ROIManager(bad_streak_tolerance=1)
+        mask = np.zeros((200, 200), dtype=bool)
+        mask[120:180, 120:180] = True
+
+        manager.update_from_segmentation(mask, (200, 200))
+        held = manager.update_from_segmentation(None, (200, 200))
+        dropped = manager.update_from_segmentation(None, (200, 200))
+
+        self.assertTrue(held.valid)
+        self.assertFalse(dropped.valid)
+        self.assertEqual(dropped.reason, "no_mask_from_yolo")
 
 
 if __name__ == "__main__":

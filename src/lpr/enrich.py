@@ -88,6 +88,19 @@ def _format_event_id(value: object, fallback: int) -> str:
         return f"event_{safe}"
 
 
+def _remove_stale_plate_outputs(plate_crop_dir: Path) -> None:
+    if not plate_crop_dir.exists():
+        return
+    for path in plate_crop_dir.iterdir():
+        if path.is_file() and (
+            path.name.endswith("_plate.jpg") or path.name.endswith("_plate_attempt.jpg")
+        ):
+            try:
+                path.unlink()
+            except OSError as exc:
+                logger.warning("Failed to remove stale plate output %s: %s", path, exc)
+
+
 def _init_worker(lpr_cfg: Dict) -> None:
     global _LPR_MODEL, _CROP_MARGIN, _INPUT_FIELD, _BBOX_FIELD, _PLATE_CROP_DIR
     _CROP_MARGIN = int(lpr_cfg.get("crop_margin", 15) or 0)
@@ -213,6 +226,8 @@ def enrich_events_csv_with_lpr(input_csv: str, output_csv: str | None, cfg: Dict
         rows.append(row_dict)
 
     plate_crop_dir = Path(lpr_cfg.get("plate_crop_dir") or input_path.parent / "plate_crops")
+    plate_crop_dir.mkdir(parents=True, exist_ok=True)
+    _remove_stale_plate_outputs(plate_crop_dir)
     worker_cfg = {
         "backend": lpr_cfg.get("backend", "onnxruntime-gpu"),
         "model_dir": lpr_cfg.get("model_dir") or None,
