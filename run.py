@@ -55,7 +55,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--lane-weights",
-        default=str(DEFAULT_LANE_WEIGHTS_REL),
+        default=None,
         help="Path to emergency lane segmentation weights.",
     )
     parser.add_argument(
@@ -178,6 +178,7 @@ def _save_best_snapshot(
     event: OccupancyEvent,
     event_id: int,
     snapshot_dir: Path,
+    raw_snapshot_dir: Path,
     show_tracks: bool,
     show_footpoints: bool,
 ) -> Optional[Path]:
@@ -185,6 +186,12 @@ def _save_best_snapshot(
     snapshot_frame = best_snapshot.get("frame") if isinstance(best_snapshot, dict) else None
     if snapshot_frame is None:
         return None
+
+    raw_snapshot_dir.mkdir(parents=True, exist_ok=True)
+    raw_snap_path = raw_snapshot_dir / f"event_{event_id:03d}.jpg"
+    raw_success = cv2.imwrite(str(raw_snap_path), snapshot_frame)
+    if raw_success and raw_snap_path.exists():
+        event.raw_frame_path = str(raw_snap_path)
 
     snapshot = snapshot_frame.copy()
     _overlay_lane_mask(snapshot, best_snapshot.get("lane_mask"))
@@ -239,6 +246,7 @@ def export_events(events, output_csv: Path, fps: float) -> None:
             "start_time_s": start_time,
             "end_time_s": end_time,
             "best_frame_path": event.best_frame_path or "",
+            "raw_frame_path": event.raw_frame_path or "",
             "plate_crop_path": event.plate_crop_path or "",
             "best_bbox": best_bbox_str,
         }
@@ -392,13 +400,19 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     lane_class_id = int(dynamic_seg_cfg.get("class_id", 0))
     lane_class_name = str(dynamic_seg_cfg.get("class_name", "emergency_lane"))
 
-    lane_weights_path = resolve_path(PROJECT_ROOT, args.lane_weights)
+    lane_weights_setting = (
+        args.lane_weights
+        or dynamic_seg_cfg.get("model")
+        or str(DEFAULT_LANE_WEIGHTS_REL)
+    )
+    lane_weights_path = resolve_path(PROJECT_ROOT, lane_weights_setting)
     lane_model = YOLO(str(lane_weights_path))
     print(f"Lane model classes: {lane_model.names}")
     lane_predict_args: Dict[str, object] = {"verbose": False}
     lane_predict_args["retina_masks"] = False
-    if model_cfg.get("device") is not None:
-        lane_predict_args["device"] = model_cfg.get("device", 0)
+    lane_device = dynamic_seg_cfg.get("device", model_cfg.get("device"))
+    if lane_device is not None:
+        lane_predict_args["device"] = lane_device
     if lane_conf is not None:
         lane_predict_args["conf"] = float(lane_conf)
     if lane_imgsz is not None:
@@ -429,9 +443,15 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     )
 
     events_cfg = config.get("events", {})
+    min_frames_in = int(events_cfg.get("min_frames_in", 5))
+    min_frames_out = int(events_cfg.get("min_frames_out", 5))
+    reconnect_window_frames = int(
+        events_cfg.get("reconnect_window_frames", 0)
+    )
     accumulator = EventAccumulator(
-        min_frames_in=int(events_cfg.get("min_frames_in", 5)),
-        min_frames_out=int(events_cfg.get("min_frames_out", 5)),
+        min_frames_in=min_frames_in,
+        min_frames_out=min_frames_out,
+        reconnect_window_frames=reconnect_window_frames,
     )
 
     render_cfg = config.get("render", {})
@@ -445,6 +465,8 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     outputs_cfg["csv_filename"] = f"{source_path.stem}.csv"
     snapshot_dir = output_dir / "snapshots"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
+    raw_snapshot_dir = output_dir / "raw_snapshots"
+    raw_snapshot_dir.mkdir(parents=True, exist_ok=True)
     failure_dir = output_dir / "failures"
     debug_log_path = output_dir / "debug_log.csv"
     if args.diagnose:
@@ -575,7 +597,14 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
                 print(
                     f"Completed event: track {event.track_id} | frames {event.start_frame}-{event.end_frame} | duration {duration}"
                 )
-                snap_path = _save_best_snapshot(event, event_id, snapshot_dir, show_tracks, show_footpoints)
+                snap_path = _save_best_snapshot(
+                    event,
+                    event_id,
+                    snapshot_dir,
+                    raw_snapshot_dir,
+                    show_tracks,
+                    show_footpoints,
+                )
 
             if args.diagnose:
                 debug_rows.append(
@@ -642,7 +671,14 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
         for idx, event in enumerate(events, start=1):
             if event.best_frame_path and Path(event.best_frame_path).exists():
                 continue
-            _save_best_snapshot(event, idx, snapshot_dir, show_tracks, show_footpoints)
+            _save_best_snapshot(
+                event,
+                idx,
+                snapshot_dir,
+                raw_snapshot_dir,
+                show_tracks,
+                show_footpoints,
+            )
     if args.diagnose and debug_rows:
         debug_df = pd.DataFrame(debug_rows)
         debug_df.to_csv(debug_log_path, index=False)

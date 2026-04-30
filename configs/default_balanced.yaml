@@ -30,6 +30,7 @@ roi:
 events:
   min_frames_in: 5
   min_frames_out: 30
+  reconnect_window_frames: 45
 
 render:
   show_tracks: true
@@ -51,7 +52,7 @@ license_plate_recognition:
   enable: true
   backend: onnxruntime-gpu
   model_dir: ""
-  input_field: best_frame_path
+  input_field: raw_frame_path
   output_csv: auto
   write_encoding: utf-8-sig
   crop_margin: 15

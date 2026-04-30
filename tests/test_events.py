@@ -58,6 +58,26 @@ class EventLogicTests(unittest.TestCase):
         self.assertEqual(event.start_frame, 0)
         self.assertEqual(event.end_frame, 1)
 
+    def test_same_track_id_only_emits_first_event(self):
+        acc = EventAccumulator(min_frames_in=2, min_frames_out=1)
+        inside = {"track_id": 12, "bbox": [0, 0, 2, 2], "footpoint": [1, 2], "inside": True}
+        outside = {"track_id": 12, "bbox": [0, 0, 2, 2], "footpoint": [1, 2], "inside": False}
+
+        acc.update(0, [inside])
+        acc.update(1, [inside])
+        first_events = acc.update(2, [outside])
+
+        acc.update(10, [inside])
+        acc.update(11, [inside])
+        second_events = acc.update(12, [outside])
+
+        self.assertEqual(len(first_events), 1)
+        self.assertEqual(first_events[0].track_id, 12)
+        self.assertEqual(first_events[0].start_frame, 0)
+        self.assertEqual(first_events[0].end_frame, 1)
+        self.assertEqual(second_events, [])
+        self.assertEqual(len(acc.completed), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

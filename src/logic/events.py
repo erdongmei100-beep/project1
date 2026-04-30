@@ -21,6 +21,7 @@ class OccupancyEvent:
     frames: List[FrameOccupancy] = field(default_factory=list)
     best_snapshot_data: Optional[Dict[str, object]] = None
     best_frame_path: Optional[str] = None
+    raw_frame_path: Optional[str] = None
     plate_crop_path: Optional[str] = None
 
     @property
@@ -86,6 +87,7 @@ class EventAccumulator:
         self.reconnect_window_frames = max(int(reconnect_window_frames), 0)
         self._states: Dict[int, _TrackState] = {}
         self._pending: Dict[int, _PendingEvent] = {}
+        self._emitted_track_ids: set[int] = set()
         self.completed: List[OccupancyEvent] = []
 
     def update(
@@ -205,7 +207,10 @@ class EventAccumulator:
             if frame_idx > pending.finalize_after_frame
         ]
         for track_id in expired_ids:
-            finalized.append(self._pending.pop(track_id).to_event())
+            event = self._pending.pop(track_id).to_event()
+            event = self._accept_event(event)
+            if event is not None:
+                finalized.append(event)
         return finalized
 
     def _restore_pending(self, track_id: int) -> None:
@@ -251,7 +256,7 @@ class EventAccumulator:
         )
         self._states[track_id] = _TrackState()
         if force or self.reconnect_window_frames <= 0 or frame_idx is None:
-            return event
+            return self._accept_event(event)
 
         self._pending[track_id] = _PendingEvent(
             track_id=track_id,
@@ -263,4 +268,10 @@ class EventAccumulator:
             finalize_after_frame=frame_idx + self.reconnect_window_frames,
         )
         return None
+
+    def _accept_event(self, event: OccupancyEvent) -> Optional[OccupancyEvent]:
+        if event.track_id in self._emitted_track_ids:
+            return None
+        self._emitted_track_ids.add(event.track_id)
+        return event
 
