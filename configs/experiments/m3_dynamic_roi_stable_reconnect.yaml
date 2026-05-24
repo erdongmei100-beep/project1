@@ -1,0 +1,79 @@
+model:
+  weights: yolov8n.pt
+  device: 0
+  imgsz: 640
+
+tracking:
+  implementation: enhanced_byte
+  conf: 0.25
+  iou: 0.45
+  max_det: 1000
+  duplicate_filter: false
+  detection_filter:
+    enable_class_whitelist: false
+    class_whitelist:
+      - car
+      - bus
+      - truck
+    edge_filter:
+      enable: false
+      edge_margin_ratio: 0.03
+      min_height_ratio: 0.25
+      max_aspect_ratio: 0.55
+      min_confidence: 0.45
+  static_filter:
+    enable: false
+  tracker_config: configs/tracker/bytetrack_highway.yaml
+
+roi:
+  enable: true
+  mode: dynamic_seg
+  dynamic_seg:
+    model: weights/lane_seg_v3.pt
+    device: 0
+    imgsz: 640
+    conf: 0.25
+    class_id: 0
+  dynamic_filters:
+    min_area_ratio: 0.0001
+    max_area_ratio: 0.4
+    min_centroid_x_ratio: 0.5
+    max_centroid_y_ratio: 0.98
+    max_centroid_jump: 0.15
+    bad_streak_tolerance: 60
+    good_streak: 5
+
+events:
+  min_frames_in: 5
+  min_frames_out: 30
+  reconnect_window_frames: 45
+
+render:
+  show_tracks: true
+  show_footpoints: true
+
+data:
+  videos_dir: data/videos
+  rois_dir: data/rois
+
+outputs:
+  root: data/experiment_outputs/m3_dynamic_roi_stable_reconnect
+  video_filename: ec_vis.mp4
+  csv_filename: ec.csv
+  clip_dir: clips
+  clip_pre_seconds: 1.0
+  clip_post_seconds: 1.0
+
+license_plate_recognition:
+  enable: false
+  backend: onnxruntime-gpu
+  model_dir: ""
+  input_field: raw_frame_path
+  output_csv: auto
+  write_encoding: utf-8-sig
+  crop_margin: 15
+  quality_filter:
+    enable: true
+    blur_var_threshold: 35
+    format_check: false
+  progress_interval: 50

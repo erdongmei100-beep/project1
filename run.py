@@ -15,6 +15,10 @@ from ultralytics import YOLO
 import torch
 
 from src.dettrack.pipeline import DetectorTracker
+from src.dettrack.track_filters import (
+    StaticPseudoTrackFilter,
+    StaticPseudoTrackFilterConfig,
+)
 from src.io.video import VideoMetadata, probe_video
 from src.logic.events import EventAccumulator, FrameOccupancy, OccupancyEvent
 from src.roi.manager import ROIManager
@@ -223,10 +227,36 @@ def _save_best_snapshot(
     return None
 
 
-def export_events(events, output_csv: Path, fps: float) -> None:
+def _next_unlocked_csv_path(output_csv: Path) -> Path:
+    base = output_csv.with_name(f"{output_csv.stem}_unlocked{output_csv.suffix}")
+    if not base.exists():
+        return base
+    for index in range(2, 1000):
+        candidate = output_csv.with_name(f"{output_csv.stem}_unlocked_{index}{output_csv.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"Unable to find an available fallback CSV path for {output_csv}")
+
+
+def _write_csv_with_fallback(df: pd.DataFrame, output_csv: Path) -> Path:
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        df.to_csv(output_csv, index=False, encoding="utf-8-sig")
+        return output_csv
+    except PermissionError as exc:
+        fallback_csv = _next_unlocked_csv_path(output_csv)
+        df.to_csv(fallback_csv, index=False, encoding="utf-8-sig")
+        print(
+            f"Warning: Could not overwrite {output_csv} because it is locked. "
+            f"Saved CSV to {fallback_csv} instead. Details: {exc}"
+        )
+        return fallback_csv
+
+
+def export_events(events, output_csv: Path, fps: float) -> Optional[Path]:
     if not events:
         print("No occupancy events detected; skipping CSV export.")
-        return
+        return None
     rows = []
     for idx, event in enumerate(events, start=1):
         start_time = event.start_frame / fps if fps else None
@@ -252,8 +282,9 @@ def export_events(events, output_csv: Path, fps: float) -> None:
         }
         rows.append(row)
     df = pd.DataFrame(rows)
-    df.to_csv(output_csv, index=False, encoding="utf-8-sig")
-    print(f"Saved CSV to {output_csv}")
+    actual_csv = _write_csv_with_fallback(df, output_csv)
+    print(f"Saved CSV to {actual_csv}")
+    return actual_csv
 
 
 def _compute_clip_range(
@@ -377,6 +408,33 @@ def _get_float_config(value: object, default: float) -> float:
         return float(default)
 
 
+def _resolve_output_dir(outputs_cfg: Dict[str, object], source_path: Path) -> Path:
+    root_setting = str(outputs_cfg.get("root") or project_path("data", "outputs"))
+    output_root = resolve_path(PROJECT_ROOT, root_setting)
+    return output_root / source_path.stem
+
+
+def _resolve_fixed_roi_path(roi_cfg: Dict[str, object]) -> Path:
+    fixed_cfg = dict(roi_cfg.get("fixed") or {})
+    path_setting = fixed_cfg.get("path") or roi_cfg.get("path") or project_path("data", "rois", "ec.json")
+    return resolve_path(PROJECT_ROOT, str(path_setting))
+
+
+def _resolve_config_path(config_value: str) -> Path:
+    config_path = Path(config_value)
+    if not config_path.is_absolute():
+        config_path = (PROJECT_ROOT / config_path).resolve()
+    if config_path.exists():
+        return config_path
+    if config_path.suffix:
+        return config_path
+    for suffix in (".yaml", ".yml"):
+        candidate = config_path.with_suffix(suffix)
+        if candidate.exists():
+            return candidate
+    return config_path
+
+
 def _iter_video_files(directory: Path) -> Iterable[Path]:
     supported = {".mp4", ".avi", ".mov", ".mkv"}
     for path in sorted(directory.iterdir()):
@@ -394,32 +452,38 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     lpr_enabled = bool(lpr_cfg.get("enable")) or args.lpr
 
     roi_cfg = config.get("roi", {}) or {}
+    roi_enabled = bool(roi_cfg.get("enable", True))
+    roi_mode = str(roi_cfg.get("mode") or "dynamic_seg").lower()
     dynamic_seg_cfg = dict(roi_cfg.get("dynamic_seg") or {})
     lane_conf = dynamic_seg_cfg.get("conf")
     lane_imgsz = dynamic_seg_cfg.get("imgsz")
     lane_class_id = int(dynamic_seg_cfg.get("class_id", 0))
     lane_class_name = str(dynamic_seg_cfg.get("class_name", "emergency_lane"))
 
-    lane_weights_setting = (
-        args.lane_weights
-        or dynamic_seg_cfg.get("model")
-        or str(DEFAULT_LANE_WEIGHTS_REL)
-    )
-    lane_weights_path = resolve_path(PROJECT_ROOT, lane_weights_setting)
-    lane_model = YOLO(str(lane_weights_path))
-    print(f"Lane model classes: {lane_model.names}")
+    lane_model = None
     lane_predict_args: Dict[str, object] = {"verbose": False}
-    lane_predict_args["retina_masks"] = False
-    lane_device = dynamic_seg_cfg.get("device", model_cfg.get("device"))
-    if lane_device is not None:
-        lane_predict_args["device"] = lane_device
-    if lane_conf is not None:
-        lane_predict_args["conf"] = float(lane_conf)
-    if lane_imgsz is not None:
-        lane_predict_args["imgsz"] = int(lane_imgsz)
+    if roi_enabled and roi_mode == "dynamic_seg":
+        lane_weights_setting = (
+            args.lane_weights
+            or dynamic_seg_cfg.get("model")
+            or str(DEFAULT_LANE_WEIGHTS_REL)
+        )
+        lane_weights_path = resolve_path(PROJECT_ROOT, lane_weights_setting)
+        lane_model = YOLO(str(lane_weights_path))
+        print(f"Lane model classes: {lane_model.names}")
+        lane_predict_args["retina_masks"] = False
+        lane_device = dynamic_seg_cfg.get("device", model_cfg.get("device"))
+        if lane_device is not None:
+            lane_predict_args["device"] = lane_device
+        if lane_conf is not None:
+            lane_predict_args["conf"] = float(lane_conf)
+        if lane_imgsz is not None:
+            lane_predict_args["imgsz"] = int(lane_imgsz)
 
     filters_cfg = dict(roi_cfg.get("dynamic_filters") or {})
+    roi_path = _resolve_fixed_roi_path(roi_cfg) if roi_enabled and roi_mode == "fixed" else None
     roi_manager = ROIManager(
+        roi_path=roi_path,
         min_area_ratio=float(filters_cfg.get("min_area_ratio", 0.005)),
         max_area_ratio=float(filters_cfg.get("max_area_ratio", 0.4)),
         min_centroid_x_ratio=float(filters_cfg.get("min_centroid_x_ratio", 0.5)),
@@ -459,7 +523,7 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
     show_footpoints = bool(render_cfg.get("show_footpoints", True))
 
     outputs_cfg = dict(config.get("outputs") or config.get("output") or {})
-    output_dir = project_path("data", "outputs", source_path.stem)
+    output_dir = _resolve_output_dir(outputs_cfg, source_path)
     output_dir.mkdir(parents=True, exist_ok=True)
     outputs_cfg["video_filename"] = f"{source_path.stem}.mp4"
     outputs_cfg["csv_filename"] = f"{source_path.stem}.csv"
@@ -478,6 +542,9 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
 
     fps = metadata.fps or 25.0
     tracker = prepare_tracker(config, tracker_cfg, int(round(fps)))
+    static_track_filter = StaticPseudoTrackFilter(
+        StaticPseudoTrackFilterConfig.from_dict(tracking_cfg.get("static_filter"))
+    )
     video_writer = None
     video_output_path = output_dir / f"{source_path.stem}.mp4"
     csv_output_path = output_dir / f"{source_path.stem}.csv"
@@ -502,33 +569,44 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
                         (frame.shape[1], frame.shape[0]),
                     )
 
-            lane_results = lane_model.predict(source=frame, **lane_predict_args)
             frame_height, frame_width = frame.shape[:2]
             lane_mask: Optional[np.ndarray] = None
-            if lane_results and lane_results[0].masks is not None:
-                lane_result = lane_results[0]
-                lane_mask_img = np.zeros(frame.shape[:2], dtype=np.uint8)
-                polygons = lane_result.masks.xy or []
-                class_ids = lane_result.boxes.cls if lane_result.boxes is not None else None
-                cls_ids = class_ids.cpu().numpy() if hasattr(class_ids, "cpu") else np.asarray(class_ids) if class_ids is not None else None
-                if cls_ids is not None:
-                    for polygon, cls_id in zip(polygons, cls_ids):
-                        if int(cls_id) == lane_class_id:
-                            cv2.fillPoly(lane_mask_img, [polygon.astype(np.int32)], 1)
-                if np.any(lane_mask_img):
-                    lane_mask = lane_mask_img.astype(bool)
 
-            if lane_mask is None:
-                print(f"[DEBUG] Frame {frame_idx}: YOLO detected no mask for class {lane_class_id}")
+            if not roi_enabled:
+                roi_active = False
+                active_polygon = []
+                roi_reason = "roi_disabled"
+            elif roi_mode == "fixed":
+                roi_manager.ensure_ready((frame_width, frame_height))
+                roi_active = True
+                active_polygon = roi_manager.polygon
+                roi_reason = "fixed_roi"
+            else:
+                lane_results = lane_model.predict(source=frame, **lane_predict_args) if lane_model is not None else []
+                if lane_results and lane_results[0].masks is not None:
+                    lane_result = lane_results[0]
+                    lane_mask_img = np.zeros(frame.shape[:2], dtype=np.uint8)
+                    polygons = lane_result.masks.xy or []
+                    class_ids = lane_result.boxes.cls if lane_result.boxes is not None else None
+                    cls_ids = class_ids.cpu().numpy() if hasattr(class_ids, "cpu") else np.asarray(class_ids) if class_ids is not None else None
+                    if cls_ids is not None:
+                        for polygon, cls_id in zip(polygons, cls_ids):
+                            if int(cls_id) == lane_class_id:
+                                cv2.fillPoly(lane_mask_img, [polygon.astype(np.int32)], 1)
+                    if np.any(lane_mask_img):
+                        lane_mask = lane_mask_img.astype(bool)
 
-            roi_status = roi_manager.update_from_segmentation(lane_mask, (frame_width, frame_height))
-            if not roi_status.valid:
-                print(f"[DEBUG] Frame {frame_idx}: ROI rejected by Manager. Reason: {roi_status.reason}")
+                if lane_mask is None:
+                    print(f"[DEBUG] Frame {frame_idx}: YOLO detected no mask for class {lane_class_id}")
 
-            roi_active = roi_status.valid
-            active_polygon = roi_status.polygon if roi_active else []
+                roi_status = roi_manager.update_from_segmentation(lane_mask, (frame_width, frame_height))
+                if not roi_status.valid:
+                    print(f"[DEBUG] Frame {frame_idx}: ROI rejected by Manager. Reason: {roi_status.reason}")
 
-            roi_reason = roi_status.reason or ("ok" if roi_active else "unknown")
+                roi_active = roi_status.valid
+                active_polygon = roi_status.polygon if roi_active else []
+                roi_reason = roi_status.reason or ("ok" if roi_active else "unknown")
+
             ego_point = (frame_width / 2.0, frame_height - 1)
             ego_in_lane = _point_in_mask(ego_point, lane_mask)
             lane_area_ratio, lane_centroid_x = _lane_metrics(lane_mask, (frame_width, frame_height))
@@ -567,6 +645,13 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
                         continue
                     conf = conf_list[idx] if idx < len(conf_list) else None
                     x1, y1, x2, y2 = bbox[:4]
+
+                    if static_track_filter.update_and_should_suppress(
+                        track_id=track_id_int,
+                        bbox=(float(x1), float(y1), float(x2), float(y2)),
+                        frame_size=(frame_width, frame_height),
+                    ):
+                        continue
 
                     center_x = (float(x1) + float(x2)) / 2.0
                     if frame_width > 0 and center_x / float(frame_width) > 0.6:
@@ -717,24 +802,28 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
         except Exception as exc:  # pragma: no cover - best effort plotting
             print(f"Skipping diagnostic plots due to error: {exc}")
 
+    actual_csv_output_path: Optional[Path] = None
     if args.save_csv or lpr_enabled:
-        export_events(events, csv_output_path, fps)
+        actual_csv_output_path = export_events(events, csv_output_path, fps)
 
     if lpr_enabled:
         if not events:
             print(f"LPR enabled but no events detected for {source_path.name}; skipping LPR enrichment.")
-        elif not csv_output_path.exists():
-            print(f"LPR enabled but base CSV not found at {csv_output_path}; skipping LPR enrichment.")
+        elif actual_csv_output_path is None or not actual_csv_output_path.exists():
+            print(f"LPR enabled but base CSV not found for {source_path.name}; skipping LPR enrichment.")
         else:
             output_csv_cfg = lpr_cfg.get("output_csv", "auto")
             if not output_csv_cfg or str(output_csv_cfg).lower() == "auto":
-                lpr_output_csv = csv_output_path.with_name("events_with_plate.csv")
+                lpr_output_csv = actual_csv_output_path.with_name("events_with_plate.csv")
             else:
                 lpr_output_csv = resolve_path(PROJECT_ROOT, str(output_csv_cfg))
-            enriched_path = enrich_events_csv_with_lpr(
-                str(csv_output_path), str(lpr_output_csv), lpr_cfg
-            )
-            print(f"Saved LPR-enriched CSV to {enriched_path}")
+            try:
+                enriched_path = enrich_events_csv_with_lpr(
+                    str(actual_csv_output_path), str(lpr_output_csv), lpr_cfg
+                )
+                print(f"Saved LPR-enriched CSV to {enriched_path}")
+            except PermissionError as exc:
+                print(f"Warning: LPR CSV export failed because the output file is locked: {exc}")
 
     if args.clip:
         export_event_clips(events, metadata, output_dir, fps, clip_pre_seconds, clip_post_seconds, clip_subdir)
@@ -742,9 +831,7 @@ def process_video(source_path: Path, base_config: Dict[str, object], args: argpa
 
 def main() -> None:
     args = parse_args()
-    config_path = Path(args.config)
-    if not config_path.is_absolute():
-        config_path = (PROJECT_ROOT / config_path).resolve()
+    config_path = _resolve_config_path(args.config)
     config = load_config(config_path)
 
     source_path = resolve_path(PROJECT_ROOT, args.source)

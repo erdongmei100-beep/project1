@@ -8,6 +8,10 @@ from typing import Dict, Iterator, Optional
 import torch
 from ultralytics import YOLO
 
+from src.dettrack.detection_filters import (
+    DetectionFilterConfig,
+    filter_vehicle_detection_indices,
+)
 from src.dettrack.duplicate_filter import filter_duplicate_box_indices
 from src.dettrack.enhanced_tracker import EnhancedBYTETracker
 from src.utils.config import load_config
@@ -37,6 +41,9 @@ class DetectorTracker:
         self.duplicate_filter_enabled = bool(self.tracking_options.get("duplicate_filter", True))
         self.duplicate_filter_same_class_only = bool(
             self.tracking_options.get("duplicate_filter_same_class_only", True)
+        )
+        self.detection_filter_config = DetectionFilterConfig.from_dict(
+            self.tracking_options.get("detection_filter")
         )
         self.tracker_cfg = Path(tracker_cfg) if tracker_cfg is not None else None
         self.args: Dict[str, object] = {
@@ -72,15 +79,32 @@ class DetectorTracker:
         return SimpleNamespace(**tracker_args)
 
     def _filter_result_boxes(self, result):
-        if not self.duplicate_filter_enabled or result.boxes is None or len(result.boxes) <= 1:
+        if result.boxes is None or len(result.boxes) == 0:
             return result
-        keep = filter_duplicate_box_indices(
+        names = getattr(result, "names", None) or getattr(self.model, "names", None)
+        frame_shape = getattr(result, "orig_shape", None)
+        if frame_shape is None and getattr(result, "orig_img", None) is not None:
+            frame_shape = result.orig_img.shape[:2]
+
+        keep = filter_vehicle_detection_indices(
             result.boxes.cpu().numpy(),
+            names=names,
+            frame_shape=frame_shape,
+            config=self.detection_filter_config,
+        )
+        if len(keep) == 0:
+            return result[keep]
+
+        filtered = result[keep]
+        if not self.duplicate_filter_enabled or filtered.boxes is None or len(filtered.boxes) <= 1:
+            return filtered
+        duplicate_keep = filter_duplicate_box_indices(
+            filtered.boxes.cpu().numpy(),
             same_class_only=self.duplicate_filter_same_class_only,
         )
-        if len(keep) == len(result.boxes):
-            return result
-        return result[keep]
+        if len(duplicate_keep) == len(filtered.boxes):
+            return filtered
+        return filtered[duplicate_keep]
 
     def _track_with_enhanced_tracker(self, source: Path | str) -> Iterator:
         assert self._enhanced_tracker is not None

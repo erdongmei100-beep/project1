@@ -1,7 +1,9 @@
 .venv*/
 node_modules/
 data/
-data/outputs/
-data/materials/
+docs/
+runs/
+weights/
+tools/bin/
 __pycache__/
 *.py[cod]

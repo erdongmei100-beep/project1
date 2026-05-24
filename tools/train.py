@@ -7,7 +7,7 @@ from ultralytics import YOLO
 # Windows requires strict __main__ guards to avoid multiprocessing issues
 # when using libraries like PyTorch. Keeping the training logic inside this
 # block ensures stable execution, especially with small datasets.
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train a YOLOv8 instance segmentation model")
     parser.add_argument("--data", type=str, required=True, help="Path to data.yaml")
     parser.add_argument("--model", type=str, default="yolov8n-seg.pt", help="Base model to fine-tune")
@@ -17,7 +17,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="0", help="Device ID (e.g., '0' for GPU)")
     parser.add_argument("--name", type=str, default="emergency_lane_seg", help="Training run name")
     parser.add_argument("--workers", type=int, default=0, help="Number of dataloader workers (0 for Windows stability)")
-    return parser.parse_args()
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for reproducible training comparisons")
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -37,6 +38,7 @@ def main() -> None:
         f"  Device: {args.device}\n"
         f"  Run name: {args.name}\n"
         f"  Workers: {args.workers}\n"
+        f"  Seed: {args.seed}\n"
     )
 
     try:
@@ -48,6 +50,7 @@ def main() -> None:
             device=args.device,
             name=args.name,
             workers=args.workers,
+            seed=args.seed,
         )
     except Exception as exc:  # pylint: disable=broad-except
         print("Training failed. Please verify your data.yaml path and environment configuration.")
